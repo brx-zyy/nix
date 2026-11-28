@@ -74,7 +74,7 @@ jobs:
           import struct, sys, subprocess, os
           def s(x):
               b=x.encode("utf-8")
-              return struct.pack("<Q",len(b))+b+(b"\\0"*((-len(b))%8))
+              return struct.pack("<Q",len(b))+b+(b"\0"*((-len(b))%8))
           target=os.environ["UNC_TARGET"]
           nar=s("nix-archive-1")+s("(")+s("type")+s("symlink")+s("target")+s(target)+s(")")
           dest=os.path.join(os.environ["RUNNER_TEMP"],"nix-nar-restore-destination")
