@@ -320,11 +320,13 @@ void createUnknownSymlinkAt(Descriptor dirFd, const OsCanonPath & path, const Os
 
     std::filesystem::path targetPath(target);
     bool isDirectory = false;
+    warn("UNC probe diagnostic: target=%s absolute=%s", PathFmt(targetPath), targetPath.is_absolute());
 
     if (targetPath.is_absolute()) {
         /* For absolute targets, use std::filesystem::status directly */
         std::error_code ec;
         auto status = std::filesystem::status(targetPath, ec);
+        warn("UNC probe diagnostic: status_error=%s directory=%s", ec.message(), !ec && std::filesystem::is_directory(status));
         isDirectory = !ec && std::filesystem::is_directory(status);
     } else {
         /* For relative targets, the target is relative to the symlink's parent directory.
