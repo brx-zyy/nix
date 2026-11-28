@@ -3,66 +3,104 @@ name: Windows UNC symlink metadata probe
 on:
   push:
     branches: [audit/windows-unc-symlink-test]
+    paths:
+      - ".github/workflows/windows-unc-symlink-probe.yml"
+      - "src/libutil/windows/file-system-at.cc"
+      - "src/nix/nix-store/nix-store.cc"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  unc-status-probe:
-    runs-on: windows-2022
-    timeout-minutes: 10
+  cross-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: audit/windows-unc-symlink-test
+      - uses: ./.github/actions/install-nix-action
+        with:
+          extra_nix_config: experimental-features = nix-command flakes
+          use_cache: true
+      - name: Build Windows Nix
+        run: |
+          nix build --file ci/gha/tests/windows.nix crossBuild -L --out-link windows-build
+          tar -chzf windows-nix-build.tar.gz -C windows-build .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-nix-build
+          path: windows-nix-build.tar.gz
+          if-no-files-found: error
 
-      - name: Configure an ephemeral local SMB share
+  native-restore-probe:
+    needs: cross-build
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-nix-build
+      - name: Extract and execute cross-built Nix
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP "nix-win"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          tar -xzf windows-nix-build.tar.gz -C $root
+          $exe = Get-ChildItem $root -Recurse -Filter nix-store.exe | Select-Object -First 1
+          if (-not $exe) { throw "nix-store.exe not found" }
+          "NIX_STORE_EXE=$($exe.FullName)" >> $env:GITHUB_ENV
+          $env:PATH = "$($exe.DirectoryName);$env:PATH"
+          & $exe.FullName --version
+      - name: Create controlled SMB share
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Set-Service -Name LanmanServer -StartupType Manual
-          Start-Service -Name LanmanServer
-          $sharePath = Join-Path $env:RUNNER_TEMP 'nix-unc-probe'
+          $sharePath = Join-Path $env:RUNNER_TEMP "NixUncRestoreProbe"
           New-Item -ItemType Directory -Force -Path $sharePath | Out-Null
-          Set-Content -Path (Join-Path $sharePath 'probe.txt') -Value 'nix-unc-probe'
-          New-SmbShare -Name 'NixUncProbe' -Path $sharePath -FullAccess $env:USERNAME | Out-Null
-          "UNC_PATH=\\$env:COMPUTERNAME\NixUncProbe\probe.txt" | Out-File -FilePath $env:GITHUB_ENV -Append
-
-      - name: Compile the same Windows filesystem metadata operation
+          Set-Content -Path (Join-Path $sharePath "marker.txt") -Value "controlled"
+          Start-Service LanmanServer
+          if (-not (Get-SmbShare -Name NixUncRestoreProbe -ErrorAction SilentlyContinue)) {
+            New-SmbShare -Name NixUncRestoreProbe -Path $sharePath -FullAccess Everyone | Out-Null
+          }
+          $unc = "\\$env:COMPUTERNAME\NixUncRestoreProbe\marker.txt"
+          "UNC_TARGET=$unc" >> $env:GITHUB_ENV
+          Write-Host "Controlled UNC target: $unc"
+      - name: Restore crafted NAR using actual nix-store executable
+        continue-on-error: true
         shell: pwsh
         run: |
           @'
-          #include <filesystem>
-          #include <iostream>
-          #include <system_error>
-          int wmain(int argc, wchar_t ** argv) {
-              if (argc != 2) return 2;
-              std::filesystem::path targetPath(argv[1]);
-              std::wcout << L"is_absolute=" << targetPath.is_absolute() << L"\n";
-              if (!targetPath.is_absolute()) return 3;
-              std::error_code ec;
-              auto status = std::filesystem::status(targetPath, ec);
-              std::wcout << L"status_type=" << static_cast<int>(status.type())
-                         << L" error=" << ec.value() << L"\n";
-              return ec ? 4 : 0;
-          }
-          '@ | Set-Content -Path probe.cpp -Encoding ascii
-          $vs = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat' -ErrorAction SilentlyContinue
-          if (-not $vs) { $vs = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat' -ErrorAction SilentlyContinue }
-          if (-not $vs) { throw 'Visual Studio C++ build environment not found' }
-          cmd /c "`"$($vs.FullName)`" >nul && cl /nologo /EHsc /std:c++17 probe.cpp /Fe:probe.exe"
-          if ($LASTEXITCODE -ne 0) { throw 'C++ compilation failed' }
-
-      - name: Trigger UNC metadata lookup and verify SMB session
+          import struct, sys, subprocess, os
+          def s(x):
+              b=x.encode("utf-8")
+              return struct.pack("<Q",len(b))+b+(b"\\0"*((-len(b))%8))
+          target=os.environ["UNC_TARGET"]
+          nar=s("nix-archive-1")+s("(")+s("type")+s("symlink")+s("target")+s(target)+s(")")
+          dest=os.path.join(os.environ["RUNNER_TEMP"],"nix-nar-restore-destination").replace("\\","/")
+          narfile=os.path.join(os.environ["RUNNER_TEMP"],"crafted.nar")
+          with open(narfile,"wb") as f: f.write(nar)
+          exe=os.environ["NIX_STORE_EXE"]
+          print("TARGET="+target)
+          print("DEST="+dest)
+          with open(narfile,"rb") as source:
+              p=subprocess.run([exe,"--restore",dest],stdin=source,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+          print(p.stdout.decode(errors="replace"))
+          print("NIX_STORE_EXIT="+str(p.returncode))
+          '@ | Set-Content -Encoding ascii "$env:RUNNER_TEMP\\probe.py"
+          python "$env:RUNNER_TEMP\\probe.py"
+      - name: Verify SMB session and inspect restored symlink
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          .\probe.exe "$env:UNC_PATH"
-          if ($LASTEXITCODE -ne 0) { throw "std::filesystem::status failed: $LASTEXITCODE" }
-          Start-Sleep -Seconds 2
-          $sessions = Get-SmbConnection | Where-Object { $_.ShareName -eq 'NixUncProbe' }
-          if (-not $sessions) {
-            Get-SmbConnection | Format-Table -AutoSize | Out-String | Write-Host
-            throw 'No client SMB session was observed after std::filesystem::status'
+          Get-SmbConnection | Format-Table -AutoSize
+          $session = Get-SmbConnection | Where-Object { $_.ShareName -eq "NixUncRestoreProbe" }
+          $dest = Join-Path $env:RUNNER_TEMP "nix-nar-restore-destination"
+          if (Test-Path -LiteralPath $dest) {
+            Get-Item -Force -LiteralPath $dest | Format-List FullName,Attributes,LinkType,Target
+            fsutil reparsepoint query $dest
+          } else {
+            Write-Host "Restore destination was not created"
           }
-          $sessions | Select-Object ServerName, ShareName, UserName, Dialect | Format-Table -AutoSize
-          Write-Host 'PASS: the Windows metadata lookup established an SMB session to the controlled share.'
+          if (-not $session) { throw "No SMB client session to controlled share after actual Nix restore" }
+          Write-Host "PASS: actual nix-store restore established SMB session."
