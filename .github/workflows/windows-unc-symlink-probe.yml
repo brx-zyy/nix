@@ -1,0 +1,68 @@
+name: Windows UNC symlink metadata probe
+
+on:
+  push:
+    branches: [audit/windows-unc-symlink-test]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unc-status-probe:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure an ephemeral local SMB share
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Service -Name LanmanServer -StartupType Manual
+          Start-Service -Name LanmanServer
+          $sharePath = Join-Path $env:RUNNER_TEMP 'nix-unc-probe'
+          New-Item -ItemType Directory -Force -Path $sharePath | Out-Null
+          Set-Content -Path (Join-Path $sharePath 'probe.txt') -Value 'nix-unc-probe'
+          New-SmbShare -Name 'NixUncProbe' -Path $sharePath -FullAccess $env:USERNAME | Out-Null
+          "UNC_PATH=\\$env:COMPUTERNAME\NixUncProbe\probe.txt" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Compile the same Windows filesystem metadata operation
+        shell: pwsh
+        run: |
+          @'
+          #include <filesystem>
+          #include <iostream>
+          #include <system_error>
+          int wmain(int argc, wchar_t ** argv) {
+              if (argc != 2) return 2;
+              std::filesystem::path targetPath(argv[1]);
+              std::wcout << L"is_absolute=" << targetPath.is_absolute() << L"\n";
+              if (!targetPath.is_absolute()) return 3;
+              std::error_code ec;
+              auto status = std::filesystem::status(targetPath, ec);
+              std::wcout << L"status_type=" << static_cast<int>(status.type())
+                         << L" error=" << ec.value() << L"\n";
+              return ec ? 4 : 0;
+          }
+          '@ | Set-Content -Path probe.cpp -Encoding ascii
+          $vs = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat' -ErrorAction SilentlyContinue
+          if (-not $vs) { $vs = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat' -ErrorAction SilentlyContinue }
+          if (-not $vs) { throw 'Visual Studio C++ build environment not found' }
+          cmd /c "`"$($vs.FullName)`" >nul && cl /nologo /EHsc /std:c++17 probe.cpp /Fe:probe.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'C++ compilation failed' }
+
+      - name: Trigger UNC metadata lookup and verify SMB session
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\probe.exe "$env:UNC_PATH"
+          if ($LASTEXITCODE -ne 0) { throw "std::filesystem::status failed: $LASTEXITCODE" }
+          Start-Sleep -Seconds 2
+          $sessions = Get-SmbConnection | Where-Object { $_.ShareName -eq 'NixUncProbe' }
+          if (-not $sessions) {
+            Get-SmbConnection | Format-Table -AutoSize | Out-String | Write-Host
+            throw 'No client SMB session was observed after std::filesystem::status'
+          }
+          $sessions | Select-Object ServerName, ShareName, UserName, Dialect | Format-Table -AutoSize
+          Write-Host 'PASS: the Windows metadata lookup established an SMB session to the controlled share.'
