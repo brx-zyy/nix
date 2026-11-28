@@ -27,8 +27,9 @@ jobs:
         run: |
           nix build --file ci/gha/tests/windows.nix crossBuild -L --out-link windows-build
           test -d windows-build
-          find -L windows-build -maxdepth 3 -type f | head -100
-          tar -czf windows-nix-build.tar.gz -C windows-build .
+          # Follow Nix store symlinks so the Windows runner receives the EXE and DLLs.
+          tar -chzf windows-nix-build.tar.gz -C windows-build .
+          ls -lh windows-nix-build.tar.gz
       - uses: actions/upload-artifact@v4
         with:
           name: windows-nix-build
@@ -43,15 +44,16 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: windows-nix-build
-      - name: Extract cross-built Nix
+      - name: Extract and execute cross-built Nix
         shell: pwsh
         run: |
-          tar -xzf windows-nix-build.tar.gz -C "$env:RUNNER_TEMP"
-          Get-ChildItem "$env:RUNNER_TEMP" -Recurse -Filter nix-store.exe | Select-Object -ExpandProperty FullName
-          $exe = Get-ChildItem "$env:RUNNER_TEMP" -Recurse -Filter nix-store.exe | Select-Object -First 1
+          $root = Join-Path $env:RUNNER_TEMP "nix-win"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          tar -xzf windows-nix-build.tar.gz -C $root
+          $exe = Get-ChildItem $root -Recurse -Filter nix-store.exe | Select-Object -First 1
           if (-not $exe) { throw "nix-store.exe not found in cross-build output" }
           "NIX_STORE_EXE=$($exe.FullName)" >> $env:GITHUB_ENV
-          $env:PATH = "$($exe.DirectoryName);$env:RUNNER_TEMP;" + $env:PATH
+          $env:PATH = "$($exe.DirectoryName);$env:PATH"
           & $exe.FullName --version
       - name: Create controlled SMB share
         shell: pwsh
