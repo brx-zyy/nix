@@ -286,7 +286,11 @@ void createFileSymlinkAt(Descriptor dirFd, const OsCanonPath & path, const OsStr
 
     /* Create the file that will become the symlink */
     auto handle = ntOpenAt(
-        dirFd, path.c_str(), GENERIC_WRITE | DELETE, FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT, FILE_CREATE);
+        dirFd,
+        path.c_str(),
+        GENERIC_WRITE | DELETE | SYNCHRONIZE,
+        FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+        FILE_CREATE);
 
     writeSymlinkTarget(handle.get(), target);
 }
@@ -299,7 +303,11 @@ void createDirectorySymlinkAt(Descriptor dirFd, const OsCanonPath & path, const 
 
     /* Create the directory that will become the symlink */
     auto handle = ntOpenAt(
-        dirFd, path.c_str(), GENERIC_WRITE | DELETE, FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT, FILE_CREATE);
+        dirFd,
+        path.c_str(),
+        GENERIC_WRITE | DELETE | SYNCHRONIZE,
+        FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+        FILE_CREATE);
 
     writeSymlinkTarget(handle.get(), target);
 }
