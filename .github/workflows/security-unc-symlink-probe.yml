@@ -74,7 +74,7 @@ jobs:
             "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $listenerScript
           )
           Start-Sleep -Seconds 2
-          & "$env:RUNNER_TEMP\msys64\mingw64\bin\unc_probe.exe"
+          & "$env:GITHUB_WORKSPACE\unc_probe.exe"
           if ($LASTEXITCODE -ne 0) { throw "UNC path was not classified as absolute or probe failed" }
 
           $deadline = (Get-Date).AddSeconds(25)
