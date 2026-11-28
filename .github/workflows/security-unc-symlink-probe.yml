@@ -90,7 +90,7 @@ jobs:
               return 0;
           }
           EOF
-          g++ -std=c++20 -Wall -Wextra -Werror unc_probe.cpp -o unc_probe.exe
+          g++ -std=c++20 -Wall -Wextra -Werror -Wno-error=cast-function-type unc_probe.cpp -o unc_probe.exe
 
       - name: Observe outbound SMB connection without collecting authentication data
         shell: pwsh
