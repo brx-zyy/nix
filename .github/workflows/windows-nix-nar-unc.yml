@@ -77,13 +77,13 @@ jobs:
               return struct.pack("<Q",len(b))+b+(b"\0"*((-len(b))%8))
           target=os.environ["UNC_TARGET"]
           nar=s("nix-archive-1")+s("(")+s("type")+s("symlink")+s("target")+s(target)+s(")")
-          dest=os.path.join(os.environ["RUNNER_TEMP"],"nix-nar-restore-destination")
+          dest="nix-nar-restore-destination"
           narfile=os.path.join(os.environ["RUNNER_TEMP"],"crafted.nar")
           with open(narfile,"wb") as f: f.write(nar)
           exe=os.environ["NIX_STORE_EXE"]
-          # Use cmd.exe file redirection so the Windows process receives a native stdin handle.
-          cmd=f'"{exe}" --restore "{dest}" < "{narfile}"'
-          p=subprocess.run(["cmd.exe","/c",cmd],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+          # Pass a real file handle as stdin rather than a subprocess pipe.
+          with open(narfile,"rb") as source:
+              p=subprocess.run([exe,"--restore",dest],stdin=source,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
           print(p.stdout.decode(errors="replace"))
           print("nix-store exit:",p.returncode)
           if p.returncode != 0: sys.exit(p.returncode)
