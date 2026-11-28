@@ -1,0 +1,92 @@
+name: "Security probe: Windows UNC symlink target"
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/security-unc-symlink-probe.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  unc-status-probe:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Set up MinGW-w64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-gcc
+
+      - name: Compile the same filesystem operation used by Nix
+        shell: msys2 {0}
+        run: |
+          cat > unc_probe.cpp <<'EOF'
+          #include <filesystem>
+          #include <iostream>
+          #include <system_error>
+
+          int main() {
+              const std::filesystem::path target(
+                  L"\\\\127.0.0.1\\nix-unc-probe\\missing");
+              std::cout << "is_absolute=" << target.is_absolute() << "\\n";
+              if (!target.is_absolute()) return 2;
+
+              std::error_code ec;
+              const auto status = std::filesystem::status(target, ec);
+              std::cout << "status_type=" << static_cast<int>(status.type())
+                        << " error=" << ec.message() << "\\n";
+              return 0;
+          }
+          EOF
+          g++ -std=c++20 -Wall -Wextra -Werror unc_probe.cpp -o unc_probe.exe
+
+      - name: Observe whether status() opens an SMB connection
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $marker = Join-Path $env:RUNNER_TEMP "nix-unc-probe-connected.txt"
+          $listenerScript = Join-Path $env:RUNNER_TEMP "nix-unc-listener.ps1"
+          @'
+          $ErrorActionPreference = "Stop"
+          $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 445)
+          $listener.Start()
+          try {
+            $client = $listener.AcceptTcpClientAsync().WaitAsync([TimeSpan]::FromSeconds(25)).GetAwaiter().GetResult()
+            try {
+              $stream = $client.GetStream()
+              $buffer = New-Object byte[] 4096
+              $count = $stream.Read($buffer, 0, $buffer.Length)
+              Set-Content -Path $env:UNC_PROBE_MARKER -Value "connected; first_packet_bytes=$count"
+            } finally {
+              $client.Dispose()
+            }
+          } finally {
+            $listener.Stop()
+          }
+          '@ | Set-Content -Path $listenerScript -Encoding UTF8
+
+          $env:UNC_PROBE_MARKER = $marker
+          $server = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @(
+            "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $listenerScript
+          )
+          Start-Sleep -Seconds 2
+          & "$env:RUNNER_TEMP\msys64\mingw64\bin\unc_probe.exe"
+          if ($LASTEXITCODE -ne 0) { throw "UNC path was not classified as absolute or probe failed" }
+
+          $deadline = (Get-Date).AddSeconds(25)
+          while ((Get-Date) -lt $deadline -and -not (Test-Path $marker)) {
+            Start-Sleep -Milliseconds 250
+          }
+          if (Test-Path $marker) {
+            Get-Content $marker
+            "RESULT=SMB_CONNECTION_OBSERVED" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          } else {
+            "RESULT=NO_SMB_CONNECTION_OBSERVED" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+            throw "No TCP/445 connection observed for std::filesystem::status(UNC)."
+          }
+        env:
+          UNC_PROBE_MARKER: ${{ runner.temp }}\nix-unc-probe-connected.txt
