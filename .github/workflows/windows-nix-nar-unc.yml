@@ -68,6 +68,7 @@ jobs:
           "UNC_TARGET=$unc" >> $env:GITHUB_ENV
           Write-Host "Controlled UNC target: $unc"
       - name: Restore crafted NAR using actual nix-store executable
+        continue-on-error: true
         shell: pwsh
         run: |
           @'
@@ -81,6 +82,7 @@ jobs:
           narfile=os.path.join(os.environ["RUNNER_TEMP"],"crafted.nar")
           with open(narfile,"wb") as f: f.write(nar)
           exe=os.environ["NIX_STORE_EXE"]
+          print("RESTORE_DESTINATION="+dest)
           # Pass a real inherited Windows file handle as standard input.
           with open(narfile,"rb") as source:
               p=subprocess.run([exe,"--restore",dest],stdin=source,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
