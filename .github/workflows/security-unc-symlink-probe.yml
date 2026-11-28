@@ -21,30 +21,78 @@ jobs:
           update: true
           install: mingw-w64-x86_64-gcc
 
-      - name: Compile the same filesystem operation used by Nix
+      - name: Compile MinGW probe for Nix's Windows path logic
         shell: msys2 {0}
         run: |
           cat > unc_probe.cpp <<'EOF'
+          #include <windows.h>
+          #include <winternl.h>
           #include <filesystem>
           #include <iostream>
-          #include <system_error>
+          #include <string>
+
+          using NtCreateFileFn = NTSTATUS (NTAPI *)(
+              PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
+              PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+
+          static void probeNtPath(NtCreateFileFn ntCreateFile, HANDLE root, const std::wstring &target) {
+              UNICODE_STRING name{};
+              name.Buffer = const_cast<PWSTR>(target.data());
+              name.Length = static_cast<USHORT>(target.size() * sizeof(wchar_t));
+              name.MaximumLength = name.Length;
+
+              OBJECT_ATTRIBUTES attrs{};
+              InitializeObjectAttributes(&attrs, &name, 0, root, nullptr);
+
+              IO_STATUS_BLOCK io{};
+              HANDLE opened = INVALID_HANDLE_VALUE;
+              NTSTATUS status = ntCreateFile(
+                  &opened, FILE_READ_ATTRIBUTES, &attrs, &io, nullptr,
+                  FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                  FILE_OPEN, FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0);
+              std::wcout << L"NtCreateFile status=0x" << std::hex
+                         << static_cast<unsigned long>(status) << L" for " << target << L"\\n";
+              if (opened != INVALID_HANDLE_VALUE && opened != nullptr) CloseHandle(opened);
+          }
 
           int main() {
-              const std::filesystem::path target(
-                  L"\\\\127.0.0.1\\nix-unc-probe\\missing");
-              std::cout << "is_absolute=" << target.is_absolute() << "\\n";
-              if (!target.is_absolute()) return 2;
+              auto ntdll = GetModuleHandleW(L"ntdll.dll");
+              auto ntCreateFile = reinterpret_cast<NtCreateFileFn>(GetProcAddress(ntdll, "NtCreateFile"));
+              if (!ntCreateFile) return 3;
 
-              std::error_code ec;
-              const auto status = std::filesystem::status(target, ec);
-              std::cout << "status_type=" << static_cast<int>(status.type())
-                        << " error=" << ec.message() << "\\n";
+              HANDLE root = CreateFileW(
+                  L".", FILE_LIST_DIRECTORY | SYNCHRONIZE,
+                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                  nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+              if (root == INVALID_HANDLE_VALUE) return 4;
+
+              const std::wstring targets[] = {
+                  L"\\\\127.0.0.1\\nix-unc-probe\\missing",
+                  L"\\\\?\\UNC\\127.0.0.1\\nix-unc-probe\\missing",
+                  L"\\??\\UNC\\127.0.0.1\\nix-unc-probe\\missing"
+              };
+
+              for (const auto &target : targets) {
+                  std::filesystem::path p(target);
+                  std::wcout << L"is_absolute=" << p.is_absolute()
+                             << L" is_relative=" << p.is_relative()
+                             << L" target=" << target << L"\\n";
+                  if (p.is_absolute()) {
+                      std::error_code ec;
+                      (void)std::filesystem::status(p, ec);
+                      std::wcout << L"status_error=" << ec.message().c_str() << L"\\n";
+                  } else {
+                      probeNtPath(ntCreateFile, root, target);
+                  }
+              }
+
+              CloseHandle(root);
               return 0;
           }
           EOF
           g++ -std=c++20 -Wall -Wextra -Werror unc_probe.cpp -o unc_probe.exe
 
-      - name: Observe whether status() opens an SMB connection
+      - name: Observe outbound SMB connection without collecting authentication data
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -55,14 +103,24 @@ jobs:
           $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 445)
           $listener.Start()
           try {
-            $client = $listener.AcceptTcpClientAsync().WaitAsync([TimeSpan]::FromSeconds(25)).GetAwaiter().GetResult()
-            try {
-              $stream = $client.GetStream()
-              $buffer = New-Object byte[] 4096
-              $count = $stream.Read($buffer, 0, $buffer.Length)
-              Set-Content -Path $env:UNC_PROBE_MARKER -Value "connected; first_packet_bytes=$count"
-            } finally {
-              $client.Dispose()
+            $deadline = (Get-Date).AddSeconds(35)
+            $countConnections = 0
+            while ((Get-Date) -lt $deadline) {
+              $pending = $listener.Pending()
+              if ($pending) {
+                $client = $listener.AcceptTcpClient()
+                try {
+                  $stream = $client.GetStream()
+                  $buffer = New-Object byte[] 4096
+                  $count = $stream.Read($buffer, 0, $buffer.Length)
+                  $countConnections++
+                  Set-Content -Path $env:UNC_PROBE_MARKER -Value "connections=$countConnections; first_packet_bytes=$count"
+                } finally {
+                  $client.Dispose()
+                }
+              } else {
+                Start-Sleep -Milliseconds 100
+              }
             }
           } finally {
             $listener.Stop()
@@ -75,18 +133,15 @@ jobs:
           )
           Start-Sleep -Seconds 2
           & "$env:GITHUB_WORKSPACE\unc_probe.exe"
-          if ($LASTEXITCODE -ne 0) { throw "UNC path was not classified as absolute or probe failed" }
+          if ($LASTEXITCODE -ne 0) { throw "Native path probe failed with exit code $LASTEXITCODE" }
+          Start-Sleep -Seconds 3
 
-          $deadline = (Get-Date).AddSeconds(25)
-          while ((Get-Date) -lt $deadline -and -not (Test-Path $marker)) {
-            Start-Sleep -Milliseconds 250
-          }
           if (Test-Path $marker) {
             Get-Content $marker
             "RESULT=SMB_CONNECTION_OBSERVED" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
           } else {
             "RESULT=NO_SMB_CONNECTION_OBSERVED" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
-            throw "No TCP/445 connection observed for std::filesystem::status(UNC)."
+            throw "No TCP/445 connection observed for the candidate UNC path forms."
           }
         env:
           UNC_PROBE_MARKER: ${{ runner.temp }}\nix-unc-probe-connected.txt
