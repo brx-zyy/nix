@@ -74,25 +74,22 @@ jobs:
           import struct, sys, subprocess, os
           def s(x):
               b=x.encode("utf-8")
-              return struct.pack("<Q",len(b))+b+(b"\0"*((-len(b))%8))
+              return struct.pack("<Q",len(b))+b+(b"\\0"*((-len(b))%8))
           target=os.environ["UNC_TARGET"]
           nar=s("nix-archive-1")+s("(")+s("type")+s("symlink")+s("target")+s(target)+s(")")
-          dest="nix-nar-restore-destination"
+          dest=os.path.join(os.environ["RUNNER_TEMP"],"nix-nar-restore-destination")
           narfile=os.path.join(os.environ["RUNNER_TEMP"],"crafted.nar")
           with open(narfile,"wb") as f: f.write(nar)
           exe=os.environ["NIX_STORE_EXE"]
-          # Exercise the native Windows standard-input HANDLE path used by nix-store.
-          bash=r"C:\Program Files\Git\bin\bash.exe"
-          def msys(p):
-              drive, tail=os.path.splitdrive(p)
-              return "/"+drive[0].lower()+tail.replace("\\","/")
-          command=f'cat "{msys(narfile)}" | "{msys(exe)}" --restore "{dest}"'
-          p=subprocess.run([bash,"-lc",command],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+          # Pass a real inherited Windows file handle as standard input.
+          with open(narfile,"rb") as source:
+              p=subprocess.run([exe,"--restore",dest],stdin=source,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
           print(p.stdout.decode(errors="replace"))
           print("nix-store exit:",p.returncode)
           if p.returncode != 0: sys.exit(p.returncode)
-          '@ | Set-Content -Encoding ascii "$env:RUNNER_TEMP\probe.py"
-          python "$env:RUNNER_TEMP\probe.py"
+          print("RESTORE_DESTINATION="+dest)
+          '@ | Set-Content -Encoding ascii "$env:RUNNER_TEMP\\probe.py"
+          python "$env:RUNNER_TEMP\\probe.py"
       - name: Verify SMB session caused by Nix restore
         shell: pwsh
         run: |
