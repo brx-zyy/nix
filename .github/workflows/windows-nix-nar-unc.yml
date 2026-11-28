@@ -81,7 +81,7 @@ jobs:
           narfile=os.path.join(os.environ["RUNNER_TEMP"],"crafted.nar")
           with open(narfile,"wb") as f: f.write(nar)
           exe=os.environ["NIX_STORE_EXE"]
-          # Git Bash provides a native Windows pipe to the MinGW executable.
+          # Exercise the native Windows standard-input HANDLE path used by nix-store.
           bash=r"C:\Program Files\Git\bin\bash.exe"
           def msys(p):
               drive, tail=os.path.splitdrive(p)
