@@ -78,7 +78,7 @@ jobs:
               return struct.pack("<Q",len(b))+b+(b"\0"*((-len(b))%8))
           target=os.environ["UNC_TARGET"]
           nar=s("nix-archive-1")+s("(")+s("type")+s("symlink")+s("target")+s(target)+s(")")
-          dest=os.path.join(os.environ["RUNNER_TEMP"],"nix-nar-restore-destination").replace("\\\\","/")
+          dest=os.path.join(os.environ["RUNNER_TEMP"],"nix-nar-restore-destination").replace("\\","/")
           narfile=os.path.join(os.environ["RUNNER_TEMP"],"crafted.nar")
           with open(narfile,"wb") as f: f.write(nar)
           exe=os.environ["NIX_STORE_EXE"]
