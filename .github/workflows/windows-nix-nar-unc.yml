@@ -81,9 +81,13 @@ jobs:
           narfile=os.path.join(os.environ["RUNNER_TEMP"],"crafted.nar")
           with open(narfile,"wb") as f: f.write(nar)
           exe=os.environ["NIX_STORE_EXE"]
-          # Pass a real file handle as stdin rather than a subprocess pipe.
-          with open(narfile,"rb") as source:
-              p=subprocess.run([exe,"--restore",dest],stdin=source,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+          # Git Bash provides a native Windows pipe to the MinGW executable.
+          bash=r"C:\Program Files\Git\bin\bash.exe"
+          def msys(p):
+              drive, tail=os.path.splitdrive(p)
+              return "/"+drive[0].lower()+tail.replace("\\","/")
+          command=f'cat "{msys(narfile)}" | "{msys(exe)}" --restore "{dest}"'
+          p=subprocess.run([bash,"-lc",command],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
           print(p.stdout.decode(errors="replace"))
           print("nix-store exit:",p.returncode)
           if p.returncode != 0: sys.exit(p.returncode)
